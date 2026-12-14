@@ -413,6 +413,7 @@ impl pb::MangleService for MangleServiceImpl {
         let cmd = Command::LoadProgram(mangle_proto::LoadProgramCommand {
             name: request.name.to_string(),
             source: request.source.to_string(),
+            eval_time: 0,
         });
         match self.execute_command(cmd).await? {
             ApplyOutcome::Loaded { name, predicates } => {
@@ -660,7 +661,13 @@ impl MangleServiceImpl {
     /// directly against the store. The apply result is deterministic in
     /// both modes. Follower writes fail with `failed_precondition` and a
     /// leader hint.
+    ///
+    /// Before proposing, the command is stamped with this node's current
+    /// time as the evaluation time for `fn:time:now` (leader-resolved:
+    /// replicated inside the command, so every node — and every replay
+    /// — re-derives IDB at the same instant; DISTRIBUTED_PLAN.md §4.1).
     async fn execute_command(&self, cmd: Command) -> Result<ApplyOutcome, ConnectError> {
+        let cmd = cmd.with_eval_time(crate::store::local_now_nanos());
         match &self.engine {
             Some(engine) => {
                 let (_index, result) = engine.write(cmd).await.map_err(|e| match e {
@@ -762,7 +769,11 @@ impl MangleServiceImpl {
             ConnectError::invalid_argument("mutation stream is empty: program is required")
         })?;
 
-        let cmd = Command::Mutate(MutateCommand { program, ops });
+        let cmd = Command::Mutate(MutateCommand {
+            program,
+            ops,
+            eval_time: 0,
+        });
         let outcome = self.execute_command(cmd).await?;
 
         let (num_applied, num_skipped) = match outcome {

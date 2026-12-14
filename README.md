@@ -116,8 +116,11 @@ evaluates but WASM codegen rejects with a panic:
 *   all `fn:duration:*` functions (`from_hours`, `from_seconds`, `hours`,
     `nanos`, `add`, `mult`, `parse`, ...)
 *   all `fn:time:*` functions (`year`, `month`, `format`, `parse_rfc3339`,
-    `trunc`, `add`, `sub`, ...); `fn:time:now` additionally needs a decision
-    on non-determinism in compiled modules
+    `trunc`, `add`, `sub`, ...); `fn:time:now` needs the same
+    non-determinism decision as the interpreter got (leader-resolved
+    `eval_time` threaded through `execute_with_now` — see
+    DISTRIBUTED_PLAN.md §4.1): compiled modules will need the evaluation
+    time passed as a host import instead of a hidden clock read
 
 ### Interpreter vs. mangle-go
 

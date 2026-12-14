@@ -368,6 +368,58 @@ But this must be verified, not assumed:
   (DRed) strategy is a performance upgrade *after* its determinism is
   fuzz-tested the same way.
 
+**`fn:time:now` is the one wall-clock input reachable from program source**,
+and it is resolved by *leader-resolved evaluation time*, not banned:
+
+- Commands that trigger an IDB recompute (`Mutate`, `LoadProgram`) carry an
+  `eval_time` field (nanos since Unix epoch) stamped by the leader at
+  propose time (`MangleServiceImpl::execute_command`); it is replicated
+  inside the command, so followers, restarts and log replays all see the
+  same value.
+- `ProgramStore::apply` threads it into the recompute: `Database` stores it
+  (`set_eval_time`) and `full_recompute` executes the program via
+  `mangle_driver::execute_with_now`, so the interpreter's `fn:time:now`
+  returns the replicated instant instead of reading the local clock.
+- The IDB cache key includes `eval_time` (a cached snapshot derived at a
+  different instant must not be reused), and `Snapshot` records the last
+  applied `eval_time` so a restore recomputes time-derived IDB exactly.
+- A command with `eval_time = 0` (unset — direct, non-replicated
+  application) falls back to the applying node's local clock: the
+  pre-replication single-node semantics.
+
+This is covered by the determinism test
+(`time_now_replays_identically_with_replicated_eval_time`), a snapshot
+round-trip, and an end-to-end 3-node cluster test asserting all nodes
+derive the same `fn:time:now`-derived facts.
+
+**A second, sneakier class: per-process iteration order.** `std::HashMap`
+randomizes its iteration order per process (`RandomState`), so any code
+path where HashMap iteration order decides *fact insertion order* makes
+the same command sequence derive different state on different nodes —
+and the two-store replay test cannot catch it, because both stores share
+one process (and one `RandomState`). Two instances were found and fixed:
+
+- `Op::GroupBy` iterated its groups via `HashMap<Vec<Value>, ...>`;
+  group order decided derived-fact insertion order. This surfaced through
+  order-sensitive builtins — `fn:collect`/`fn:collect_distinct` (list
+  order is part of the value: empirically, the same program produced six
+  different lists in six processes) and `fn:float:sum` (float addition is
+  not associative; `Value::Float` equality is `to_bits`, so a different
+  accumulation order is a different fact). Groups now iterate in sorted
+  key order (`BTreeMap`), making the collect order canonical.
+- `coalesce_temporal` had the same shape (HashMap-grouped intervals,
+  emitted in random order) — also `BTreeMap` now.
+
+Also audited and safe: the other `fn:time:*` functions are pure (the
+timezone is an explicit argument, no local clock/TZ), `fn:sum`/`count`/
+`max`/`min` are order-insensitive, HashJoin only *lookups up* its build
+table (probe scan order drives output), per-relation scans iterate
+`Vec`s (insertion order, replicated by the command sequence), the
+analysis layer uses `FxHashMap`/`FxHashSet` (deterministic hashing),
+and `MANGLE_DEBUG` only gates debug logging. Snapshot serialization is
+sorted by program name, so identical state produces identical snapshot
+bytes on every node.
+
 ### 4.2 Cost of apply: full IDB recompute per committed entry
 
 A single fact insert currently triggers `recompute_idb` (clear IDB, re-run).

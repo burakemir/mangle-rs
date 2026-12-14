@@ -278,7 +278,8 @@ async fn import_programs_dir(engine: &Engine, config: &ServerConfig) -> anyhow::
         let path = entry.path();
         let name = path.file_stem().unwrap().to_string_lossy().to_string();
         let source = fs::read_to_string(&path)?;
-        let cmd = Command::LoadProgram(LoadProgramCommand { name, source });
+        let cmd = Command::LoadProgram(LoadProgramCommand { name, source, eval_time: 0 })
+            .with_eval_time(mangle_server::store::local_now_nanos());
         match engine.write(cmd).await {
             Ok((_, Ok(_))) => eprintln!("[raft] imported program {}", path.display()),
             Ok((_, Err(e))) => eprintln!("[raft] failed to import {}: {}", path.display(), e),
@@ -310,7 +311,9 @@ async fn migrate_mutation_logs(engine: &Engine, config: &ServerConfig) -> anyhow
         let cmd = Command::Mutate(MutateCommand {
             program: program.clone(),
             ops,
-        });
+            eval_time: 0,
+        })
+        .with_eval_time(mangle_server::store::local_now_nanos());
         match engine.write(cmd).await {
             Ok((_, Ok(_))) => {}
             Ok((_, Err(e))) => {

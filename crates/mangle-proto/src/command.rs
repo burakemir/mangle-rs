@@ -29,6 +29,12 @@ pub enum Command {
 pub struct MutateCommand {
     pub program: String,
     pub ops: Vec<MutationOp>,
+    /// Leader-resolved evaluation time (nanos since Unix epoch) for
+    /// `fn:time:now` during this command's IDB recompute. Proposed by
+    /// the leader, replicated in the command, so every node derives the
+    /// same facts. `0` = unset (the applying node uses its local clock;
+    /// pre-upgrade log entries replay with old semantics).
+    pub eval_time: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,8 @@ pub struct MutationOp {
 pub struct LoadProgramCommand {
     pub name: String,
     pub source: String,
+    /// Leader-resolved evaluation time (see [`MutateCommand::eval_time`]).
+    pub eval_time: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,10 +110,14 @@ pub struct SnapshotProgram {
     pub ledger: SnapshotLedger,
 }
 
-/// Mirror of `Snapshot`: the whole FSM state in canonical form.
+/// Mirror of `Snapshot`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub programs: Vec<SnapshotProgram>,
+    /// Evaluation time of the last applied command. Used when restoring:
+    /// IDB is recomputed on restore, and programs calling `fn:time:now`
+    /// must be re-derived with this time to match the pre-snapshot state.
+    pub last_eval_time: i64,
 }
 
 impl Snapshot {
@@ -121,6 +133,7 @@ impl Snapshot {
                     ..Default::default()
                 })
                 .collect(),
+            last_eval_time: self.last_eval_time,
             ..Default::default()
         }
     }
@@ -143,6 +156,7 @@ impl Snapshot {
                     })
                 })
                 .collect::<Result<_>>()?,
+            last_eval_time: s.last_eval_time,
         })
     }
 }
@@ -188,6 +202,36 @@ fn ledger_from_proto(l: &pb::SnapshotLedger) -> Result<SnapshotLedger> {
 }
 
 impl Command {
+    /// The evaluation time carried by this command (nanos since Unix
+    /// epoch). Only the variants that trigger an IDB recompute
+    /// (`Mutate`, `LoadProgram`) carry one; `0` = unset.
+    pub fn eval_time(&self) -> i64 {
+        match self {
+            Command::Mutate(m) => m.eval_time,
+            Command::LoadProgram(l) => l.eval_time,
+            Command::DeleteProgram(_) | Command::Noop => 0,
+        }
+    }
+
+    /// Stamp the evaluation time onto the command (builder-style).
+    /// Called by the leader at propose time (and by the local write
+    /// path outside replicated mode) so that every node — and every
+    /// replay — evaluates `fn:time:now` at the same instant. Variants
+    /// that never trigger a recompute are passed through unchanged.
+    pub fn with_eval_time(self, nanos: i64) -> Self {
+        match self {
+            Command::Mutate(mut m) => {
+                m.eval_time = nanos;
+                Command::Mutate(m)
+            }
+            Command::LoadProgram(mut l) => {
+                l.eval_time = nanos;
+                Command::LoadProgram(l)
+            }
+            other => other,
+        }
+    }
+
     /// Serialize to the protobuf wire form.
     pub fn to_proto(&self) -> pb::Command {
         let (type_, payload) = match self {
@@ -236,6 +280,7 @@ impl MutateCommand {
         pb::MutateCommand {
             program: self.program.clone(),
             ops: self.ops.iter().map(MutationOp::to_proto).collect(),
+            eval_time: self.eval_time,
             ..Default::default()
         }
     }
@@ -248,6 +293,7 @@ impl MutateCommand {
                 .iter()
                 .map(MutationOp::from_proto)
                 .collect::<Result<_>>()?,
+            eval_time: cmd.eval_time,
         })
     }
 }
@@ -294,6 +340,7 @@ impl LoadProgramCommand {
         pb::LoadProgramCommand {
             name: self.name.clone(),
             source: self.source.clone(),
+            eval_time: self.eval_time,
             ..Default::default()
         }
     }
@@ -302,6 +349,7 @@ impl LoadProgramCommand {
         Self {
             name: cmd.name.to_string(),
             source: cmd.source.to_string(),
+            eval_time: cmd.eval_time,
         }
     }
 }
@@ -344,6 +392,7 @@ mod tests {
                     tuple: vec![MValue::String("db".into()), MValue::Number(7), MValue::Float(0.0)],
                 },
             ],
+            eval_time: 1_700_000_000_000_000_000,
         })
     }
 
@@ -361,6 +410,7 @@ mod tests {
             Command::LoadProgram(LoadProgramCommand {
                 name: "p".into(),
                 source: "q(X) :- p(X).".into(),
+                eval_time: 1_700_000_000_000_000_000,
             }),
             Command::DeleteProgram(DeleteProgramCommand { name: "p".into() }),
             Command::Noop,
@@ -368,6 +418,33 @@ mod tests {
             let back = Command::from_proto(&cmd.to_proto()).unwrap();
             assert_eq!(cmd, back);
         }
+    }
+
+    #[test]
+    fn with_eval_time_stamps_recompute_variants() {
+        let t = 1_234_567_890_000_000_000;
+        let mutate = Command::Mutate(MutateCommand {
+            program: "p".into(),
+            ops: vec![],
+            eval_time: 0,
+        })
+        .with_eval_time(t);
+        assert_eq!(mutate.eval_time(), t);
+
+        let load = Command::LoadProgram(LoadProgramCommand {
+            name: "p".into(),
+            source: "q(X) :- p(X).".into(),
+            eval_time: 0,
+        })
+        .with_eval_time(t);
+        assert_eq!(load.eval_time(), t);
+
+        // Variants that never trigger a recompute pass through.
+        let noop = Command::Noop.with_eval_time(t);
+        assert_eq!(noop.eval_time(), 0);
+        let delete = Command::DeleteProgram(DeleteProgramCommand { name: "p".into() })
+            .with_eval_time(t);
+        assert_eq!(delete.eval_time(), 0);
     }
 
     #[test]
@@ -403,6 +480,7 @@ mod tests {
                     }],
                 },
             }],
+            last_eval_time: 1_700_000_000_000_000_000,
         };
         let back = Snapshot::from_proto(&snap.to_proto()).unwrap();
         assert_eq!(snap, back);

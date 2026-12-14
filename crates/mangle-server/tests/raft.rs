@@ -86,6 +86,7 @@ async fn acknowledged_writes_survive_restart() {
             .write(Command::LoadProgram(LoadProgramCommand {
                 name: "graph".into(),
                 source: GRAPH_SOURCE.into(),
+            eval_time: 0,
             }))
             .await
             .unwrap();
@@ -100,6 +101,7 @@ async fn acknowledged_writes_survive_restart() {
                     insert_op("edge", vec![Value::Number(2), Value::Number(3)]),
                     insert_op("edge", vec![Value::Number(3), Value::Number(4)]),
                 ],
+            eval_time: 0,
             }))
             .await
             .unwrap();
@@ -135,6 +137,7 @@ async fn snapshot_and_restart_restores_state() {
             .write(Command::LoadProgram(LoadProgramCommand {
                 name: "graph".into(),
                 source: GRAPH_SOURCE.into(),
+            eval_time: 0,
             }))
             .await
             .unwrap()
@@ -147,6 +150,7 @@ async fn snapshot_and_restart_restores_state() {
                     insert_op("edge", vec![Value::Number(1), Value::Number(2)]),
                     insert_op("edge", vec![Value::Number(2), Value::Number(3)]),
                 ],
+            eval_time: 0,
             }))
             .await
             .unwrap();
@@ -162,6 +166,7 @@ async fn snapshot_and_restart_restores_state() {
             .write(Command::Mutate(MutateCommand {
                 program: "graph".into(),
                 ops: vec![insert_op("edge", vec![Value::Number(3), Value::Number(4)])],
+            eval_time: 0,
             }))
             .await
             .unwrap();
@@ -193,6 +198,7 @@ async fn failed_command_is_deterministic_and_replays_identically() {
         .write(Command::Mutate(MutateCommand {
             program: "nope".into(),
             ops: vec![insert_op("edge", vec![Value::Number(1)])],
+        eval_time: 0,
         }))
         .await
         .unwrap();
@@ -204,6 +210,7 @@ async fn failed_command_is_deterministic_and_replays_identically() {
         .write(Command::LoadProgram(LoadProgramCommand {
             name: "t".into(),
             source: "p(1).".into(),
+        eval_time: 0,
         }))
         .await
         .unwrap();
@@ -211,6 +218,7 @@ async fn failed_command_is_deterministic_and_replays_identically() {
         .write(Command::Mutate(MutateCommand {
             program: "t".into(),
             ops: vec![insert_op("p", vec![Value::Number(2)])],
+        eval_time: 0,
         }))
         .await
         .unwrap();
@@ -268,12 +276,14 @@ fn snapshot_state_roundtrip_includes_ledger() {
                 relation: "p".into(),
                 tuple: vec![Value::Number(1)],
             }],
+        eval_time: 0,
         }))
         .unwrap();
     store
         .apply(&Command::Mutate(MutateCommand {
             program: "t".into(),
             ops: vec![insert_op("p", vec![Value::Number(3)])],
+        eval_time: 0,
         }))
         .unwrap();
 

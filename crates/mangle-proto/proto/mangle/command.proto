@@ -33,6 +33,11 @@ message Command {
 message MutateCommand {
   string program = 1;
   repeated MutationOp ops = 2;
+  // Leader-resolved evaluation time (nanos since Unix epoch) for
+  // `fn:time:now` during this command's IDB recompute. Set by the
+  // leader at propose time so every node (and every replay) derives
+  // the same facts; 0 = unset (the applying node uses its local clock).
+  int64 eval_time = 3;
 }
 
 enum MutationOpKind {
@@ -51,6 +56,10 @@ message MutationOp {
 message LoadProgramCommand {
   string name = 1;
   string source = 2;
+  // Leader-resolved evaluation time for `fn:time:now` (see
+  // MutateCommand.eval_time). Load runs the program once, so it needs
+  // the same resolution rule.
+  int64 eval_time = 3;
 }
 
 message DeleteProgramCommand {
@@ -91,4 +100,9 @@ message SnapshotProgram {
 
 message Snapshot {
   repeated SnapshotProgram programs = 1;
+  // Evaluation time of the last applied command (nanos since Unix
+  // epoch). IDB is excluded from snapshots and recomputed on restore;
+  // for programs whose rules call `fn:time:now`, the recompute must use
+  // this time to reproduce the pre-snapshot state deterministically.
+  int64 last_eval_time = 2;
 }

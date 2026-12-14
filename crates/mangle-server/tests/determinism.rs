@@ -13,7 +13,7 @@
 //! exercise recursion (`path`), negation (`not_known`), and mixed value
 //! types (numbers, strings, floats, names).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mangle_common::Value;
 use mangle_proto::{
@@ -62,12 +62,14 @@ fn build_store() -> ProgramStore {
         .apply(&Command::LoadProgram(LoadProgramCommand {
             name: "graph".into(),
             source: GRAPH_SOURCE_A.into(),
+        eval_time: 0,
         }))
         .unwrap();
     store
         .apply(&Command::LoadProgram(LoadProgramCommand {
             name: "social".into(),
             source: SOCIAL_SOURCE.into(),
+        eval_time: 0,
         }))
         .unwrap();
     store
@@ -113,6 +115,7 @@ fn random_command(rng: &mut Lcg, social_loaded: &mut bool) -> Command {
             Command::Mutate(MutateCommand {
                 program: "graph".into(),
                 ops,
+            eval_time: 0,
             })
         }
         // 4/20: mutate social (mixed types, mixed relations, mixed ops)
@@ -136,6 +139,7 @@ fn random_command(rng: &mut Lcg, social_loaded: &mut bool) -> Command {
             Command::Mutate(MutateCommand {
                 program: "social".into(),
                 ops,
+            eval_time: 0,
             })
         }
         // 2/20: re-load graph with either source variant
@@ -146,6 +150,7 @@ fn random_command(rng: &mut Lcg, social_loaded: &mut bool) -> Command {
             } else {
                 GRAPH_SOURCE_B.into()
             },
+            eval_time: 0,
         }),
         // 1/20: delete + reload social (a paired two-command cycle is
         // issued by the caller via the social_loaded flag)
@@ -160,6 +165,7 @@ fn random_command(rng: &mut Lcg, social_loaded: &mut bool) -> Command {
                 Command::LoadProgram(LoadProgramCommand {
                     name: "social".into(),
                     source: SOCIAL_SOURCE.into(),
+                eval_time: 0,
                 })
             }
         }
@@ -216,6 +222,7 @@ fn replay_equivalence_two_stores() {
         let cmd = Command::LoadProgram(LoadProgramCommand {
             name: "social".into(),
             source: SOCIAL_SOURCE.into(),
+        eval_time: 0,
         });
         apply_both(&mut a, &mut b, &cmd, STEPS + 1);
     }
@@ -253,4 +260,82 @@ fn replay_equivalence_second_seed() {
         apply_both(&mut a, &mut b, &cmd, step);
     }
     assert_states_equal(&a, &b, 200);
+}
+
+// --- `fn:time:now` determinism (leader-resolved eval time) --------------
+//
+// Programs whose rules call `fn:time:now` derive time-dependent facts. The
+// command carries a leader-resolved evaluation time, so two stores applying
+// the same command sequence (as cluster nodes do) derive identical facts —
+// without one, each store would read its own local clock and diverge.
+
+const CLOCK_SOURCE: &str = r#"
+    seen(At) :- event(E), At = fn:time:now().
+"#;
+
+fn clock_load_cmd(eval_time: i64) -> Command {
+    Command::LoadProgram(LoadProgramCommand {
+        name: "clock".into(),
+        source: CLOCK_SOURCE.into(),
+        eval_time,
+    })
+}
+
+/// Insert one `event` fact (distinct per call, so each command mutates
+/// and triggers a recompute).
+fn clock_mutate_cmd(eval_time: i64, event: i64) -> Command {
+    Command::Mutate(MutateCommand {
+        program: "clock".into(),
+        ops: vec![MutationOp {
+            kind: MutationOpKind::Insert,
+            relation: "event".into(),
+            tuple: vec![Value::Number(event)],
+        }],
+        eval_time,
+    })
+}
+
+#[test]
+fn time_now_replays_identically_with_replicated_eval_time() {
+    let t0 = 1_700_000_000_000_000_000;
+    let t1 = t0 + 5_000_000_000; // +5s
+    let t2 = t0 + 10_000_000_000; // +10s
+
+    let mut a = ProgramStore::new();
+    let mut b = ProgramStore::new();
+
+    // Same command sequence with explicit eval times: identical state.
+    // (After the load `seen` is empty — `event` has no facts yet — and
+    // each insert grows the EDB and re-derives `seen` at that command's
+    // eval time.)
+    for cmd in [
+        clock_load_cmd(t0),
+        clock_mutate_cmd(t1, 1),
+        clock_mutate_cmd(t2, 2),
+    ] {
+        apply_both(&mut a, &mut b, &cmd, 0);
+    }
+    let state = assert_states_equal(&a, &b, 0);
+    // The derived `seen` fact reflects the LAST command's eval time.
+    let expected: BTreeSet<Vec<Value>> = [vec![Value::Time(t2)]].into_iter().collect();
+    assert_eq!(state["clock"].relations.get("seen"), Some(&expected));
+
+    // Snapshot round-trip preserves the semantics: restoring into a fresh
+    // store recomputes `seen` at the snapshot's last eval time.
+    let snap = a.snapshot_state();
+    assert_eq!(snap.last_eval_time, t2);
+    let mut restored = ProgramStore::new();
+    restored.install_snapshot_state(&snap).unwrap();
+    assert_states_equal(&a, &restored, 0);
+
+    // A different eval time derives different facts (the time really
+    // flows through the recompute, not just equality-by-construction).
+    let mut c = ProgramStore::new();
+    for cmd in [clock_load_cmd(t0), clock_mutate_cmd(t1, 1)] {
+        c.apply(&cmd).unwrap();
+    }
+    assert_ne!(
+        c.canonical_state()["clock"].relations.get("seen"),
+        b.canonical_state()["clock"].relations.get("seen"),
+    );
 }

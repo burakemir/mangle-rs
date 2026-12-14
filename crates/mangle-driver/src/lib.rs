@@ -186,7 +186,20 @@ pub fn execute<'a>(
     stratified: &StratifiedProgram<'a>,
     store: Box<dyn Store + 'a>,
 ) -> Result<Interpreter<'a>> {
-    execute_with_options(ir, stratified, store, false)
+    execute_with_options(ir, stratified, store, false, None)
+}
+
+/// Like [`execute`], but fixes the value returned by `fn:time:now` to
+/// `nanos` (nanoseconds since Unix epoch) instead of reading the local
+/// clock. This is how a replicated, leader-resolved evaluation time is
+/// threaded through to program evaluation.
+pub fn execute_with_now<'a>(
+    ir: &'a mut Ir,
+    stratified: &StratifiedProgram<'a>,
+    store: Box<dyn Store + 'a>,
+    now: i64,
+) -> Result<Interpreter<'a>> {
+    execute_with_options(ir, stratified, store, false, Some(now))
 }
 
 /// Like [`execute`], but with provenance recording enabled. The
@@ -198,7 +211,7 @@ pub fn execute_with_provenance<'a>(
     stratified: &StratifiedProgram<'a>,
     store: Box<dyn Store + 'a>,
 ) -> Result<Interpreter<'a>> {
-    execute_with_options(ir, stratified, store, true)
+    execute_with_options(ir, stratified, store, true, None)
 }
 
 fn execute_with_options<'a>(
@@ -206,6 +219,7 @@ fn execute_with_options<'a>(
     stratified: &StratifiedProgram<'a>,
     store: Box<dyn Store + 'a>,
     with_provenance: bool,
+    now: Option<i64>,
 ) -> Result<Interpreter<'a>> {
     let arena = stratified.arena();
 
@@ -309,6 +323,9 @@ fn execute_with_options<'a>(
 
     // 2. Now execute using the interpreter
     let mut interpreter = Interpreter::new(ir, store);
+    if let Some(nanos) = now {
+        interpreter = interpreter.with_now(nanos);
+    }
     if with_provenance {
         interpreter = interpreter.with_provenance();
     }

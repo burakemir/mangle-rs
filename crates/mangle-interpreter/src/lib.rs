@@ -29,7 +29,7 @@
 use anyhow::{Result, anyhow};
 use mangle_ir::physical::{Aggregate, CmpOp, Condition, Constant, DataSource, Expr, Op, Operand};
 use mangle_ir::{Ir, NameId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub use mangle_common::{CompoundKind, Store, Value};
 
@@ -266,8 +266,11 @@ impl MemStore {
             return;
         }
 
-        // Group by non-temporal key columns
-        let mut groups: HashMap<Vec<Value>, Vec<(i64, i64)>> = HashMap::new();
+        // Group by non-temporal key columns. BTreeMap: the group
+        // iteration order decides the emission order of the coalesced
+        // facts, which must not depend on per-process HashMap
+        // randomization (determinism across cluster nodes).
+        let mut groups: BTreeMap<Vec<Value>, Vec<(i64, i64)>> = BTreeMap::new();
         for fact in &all_facts {
             let key: Vec<Value> = fact[..key_cols].to_vec();
             let start = match &fact[key_cols] {
@@ -620,6 +623,11 @@ pub struct Interpreter<'a> {
     ir: &'a Ir,
     store: Box<dyn Store + 'a>,
     provenance: Option<ProvenanceRecorder>,
+    /// Fixed wall-clock time for `fn:time:now` (nanos since Unix epoch).
+    /// `None` = read the local clock. Set by the database layer when a
+    /// command carries a replicated, leader-resolved evaluation time, so
+    /// that distributed nodes derive identical facts.
+    now_override: Option<i64>,
 }
 
 struct Env {
@@ -640,6 +648,7 @@ impl<'a> Interpreter<'a> {
             ir,
             store,
             provenance: None,
+            now_override: None,
         }
     }
 
@@ -647,6 +656,15 @@ impl<'a> Interpreter<'a> {
     /// records which premise facts were in the current environment.
     pub fn with_provenance(mut self) -> Self {
         self.provenance = Some(ProvenanceRecorder::default());
+        self
+    }
+
+    /// Fix the value returned by `fn:time:now` (nanos since Unix
+    /// epoch). Used for deterministic evaluation: the leader resolves
+    /// "now" once at propose time and every node evaluates at that
+    /// instant.
+    pub fn with_now(mut self, nanos: i64) -> Self {
+        self.now_override = Some(nanos);
         self
     }
 
@@ -835,7 +853,15 @@ impl<'a> Interpreter<'a> {
                     tuples.extend(nd_iter);
                 }
 
-                let mut groups: HashMap<Vec<Value>, Vec<Vec<Value>>> = HashMap::new();
+                // BTreeMap (not HashMap): group iteration order decides
+                // the insertion order of derived facts, which
+                // order-sensitive aggregates (`fn:collect`,
+                // `fn:float:sum`) bake into values. HashMap iteration
+                // order is per-process random (RandomState), which made
+                // the same program derive different facts on different
+                // nodes/processes (DISTRIBUTED_PLAN.md §4.1). Sorted keys
+                // make evaluation deterministic everywhere.
+                let mut groups: BTreeMap<Vec<Value>, Vec<Vec<Value>>> = BTreeMap::new();
 
                 for tuple in tuples {
                     if tuple.len() != vars.len() {
@@ -1279,7 +1305,7 @@ impl<'a> Interpreter<'a> {
                 for arg in args {
                     vals.push(self.eval_operand(arg, env)?);
                 }
-                eval_function(fn_name, &vals)
+                eval_function_with_now(fn_name, &vals, self.now_override)
             }
         }
     }
@@ -1328,8 +1354,16 @@ fn value_to_string(v: &Value) -> String {
     }
 }
 
-/// Evaluate a built-in function call.
+/// Evaluate a built-in function call, reading the local clock for
+/// `fn:time:now`.
 pub fn eval_function(fn_name: &str, vals: &[Value]) -> Result<Value> {
+    eval_function_with_now(fn_name, vals, None)
+}
+
+/// Evaluate a built-in function call with an optional fixed value for
+/// `fn:time:now` (`Some(nanos)` = nanoseconds since Unix epoch; `None`
+/// = read the local clock).
+pub fn eval_function_with_now(fn_name: &str, vals: &[Value], now: Option<i64>) -> Result<Value> {
     match fn_name {
         // --- Integer arithmetic (variadic) ---
         "fn:plus" => {
@@ -1548,10 +1582,15 @@ pub fn eval_function(fn_name: &str, vals: &[Value]) -> Result<Value> {
             if !vals.is_empty() {
                 return Err(anyhow!("fn:time:now: takes no arguments"));
             }
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| anyhow!("fn:time:now: {e}"))?
-                .as_nanos() as i64;
+            let nanos = match now {
+                // Leader-resolved time (DISTRIBUTED_PLAN.md §4.1): every
+                // node — and every replay — evaluates at this instant.
+                Some(n) => n,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| anyhow!("fn:time:now: {e}"))?
+                    .as_nanos() as i64,
+            };
             Ok(Value::Time(nanos))
         }
         "fn:time:add" => {
@@ -2400,6 +2439,24 @@ mod tests {
 
         assert_eq!(output[0], (36.5, 37.0));
         assert_eq!(output[1], (37.2, 37.7));
+    }
+
+    #[test]
+    fn test_time_now_override() {
+        // A fixed "now" (leader-resolved, replicated in the command)
+        // makes evaluation deterministic.
+        let t = 1_700_000_000_123_456_789;
+        let v = eval_function_with_now("fn:time:now", &[], Some(t)).unwrap();
+        assert_eq!(v, Value::Time(t));
+
+        // Unset → the local clock: a plausible recent timestamp.
+        let v = eval_function("fn:time:now", &[]).unwrap();
+        let Value::Time(nanos) = v else {
+            panic!("expected time, got {v:?}")
+        };
+        assert!(nanos > 1_600_000_000_000_000_000);
+
+        assert!(eval_function("fn:time:now", &[Value::Number(1)]).is_err());
     }
 
     #[test]

@@ -181,6 +181,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
         Command::LoadProgram(LoadProgramCommand {
             name: "graph".into(),
             source: GRAPH_SOURCE.into(),
+        eval_time: 0,
         }),
     )
     .await
@@ -194,6 +195,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
                 insert_op("edge", vec![Value::Number(1), Value::Number(2)]),
                 insert_op("edge", vec![Value::Number(2), Value::Number(3)]),
             ],
+        eval_time: 0,
         }),
     )
     .await
@@ -250,6 +252,7 @@ async fn three_node_cluster_replicates_and_fails_over() {
         Command::Mutate(MutateCommand {
             program: "graph".into(),
             ops: vec![insert_op("edge", vec![Value::Number(3), Value::Number(4)])],
+        eval_time: 0,
         }),
     )
     .await
@@ -297,6 +300,7 @@ async fn join_flow_adds_node_to_cluster() {
         Command::LoadProgram(LoadProgramCommand {
             name: "graph".into(),
             source: GRAPH_SOURCE.into(),
+        eval_time: 0,
         }),
     )
     .await
@@ -309,6 +313,7 @@ async fn join_flow_adds_node_to_cluster() {
                 insert_op("edge", vec![Value::Number(1), Value::Number(2)]),
                 insert_op("edge", vec![Value::Number(2), Value::Number(3)]),
             ],
+        eval_time: 0,
         }),
     )
     .await
@@ -401,6 +406,7 @@ async fn consistency_levels_none_weak_strong() {
         Command::LoadProgram(LoadProgramCommand {
             name: "graph".into(),
             source: GRAPH_SOURCE.into(),
+        eval_time: 0,
         }),
     )
     .await
@@ -410,6 +416,7 @@ async fn consistency_levels_none_weak_strong() {
         Command::Mutate(MutateCommand {
             program: "graph".into(),
             ops: vec![insert_op("edge", vec![Value::Number(1), Value::Number(2)])],
+        eval_time: 0,
         }),
     )
     .await
@@ -466,6 +473,7 @@ async fn consistency_levels_none_weak_strong() {
         Command::Mutate(MutateCommand {
             program: "graph".into(),
             ops: vec![insert_op("edge", vec![Value::Number(2), Value::Number(3)])],
+        eval_time: 0,
         }),
     )
     .await
@@ -544,4 +552,84 @@ async fn collect(
         }
     }
     rows
+}
+
+// --- `fn:time:now` under replication ---------------------------------------
+//
+// The leader stamps each write with an evaluation time (replicated inside
+// the command); every node re-derives the program locally at that instant.
+// A program whose rules call `fn:time:now` must therefore derive the SAME
+// time-derived facts on all nodes, despite each node recomputing at its
+// own wall-clock moment.
+
+const CLOCK_SOURCE: &str = "seen(At) :- event(E), At = fn:time:now().\n";
+
+#[tokio::test]
+async fn time_now_derives_identical_facts_on_all_nodes() {
+    let dirs: Vec<_> = (0..3)
+        .map(|i| tempfile::tempdir().unwrap().into_path().join(format!("n{i}")))
+        .collect();
+    let mut nodes = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(dir).unwrap();
+        nodes.push(start_node(i as u64 + 1, dir.clone()).await);
+    }
+    let node_refs: Vec<&Node> = nodes.iter().collect();
+    bootstrap_cluster(&node_refs).await;
+    let leader = wait_for_leader(&node_refs).await;
+
+    write_via_rpc(
+        &nodes[leader],
+        Command::LoadProgram(LoadProgramCommand {
+            name: "clock".into(),
+            source: CLOCK_SOURCE.into(),
+            eval_time: 0,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Two mutations: each grows the EDB (so each recomputes) and is
+    // stamped with the leader's clock at propose time.
+    for event in [1, 2] {
+        write_via_rpc(
+            &nodes[leader],
+            Command::Mutate(MutateCommand {
+                program: "clock".into(),
+                ops: vec![insert_op("event", vec![Value::Number(event)])],
+                eval_time: 0,
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    // All nodes eventually applied both commands...
+    wait_until(60, || {
+        node_refs
+            .iter()
+            .all(|n| n.state.read().unwrap().execute_query("clock", "event(X)").map(|f| f.len()).unwrap_or(0) == 2)
+    })
+    .await;
+
+    // ...and derived the SAME `seen` fact: the derived time is identical
+    // across nodes (leader-resolved), not each node's local clock.
+    let seen: Vec<Vec<Vec<Value>>> = node_refs
+        .iter()
+        .map(|n| {
+            n.state
+                .read()
+                .unwrap()
+                .execute_query("clock", "seen(At)")
+                .unwrap()
+        })
+        .collect();
+    assert!(!seen[0].is_empty(), "seen must be derived");
+    for (i, s) in seen.iter().enumerate() {
+        assert_eq!(s, &seen[0], "node {i} derived a different `seen` fact");
+    }
+
+    for n in nodes {
+        n.stop().await;
+    }
 }

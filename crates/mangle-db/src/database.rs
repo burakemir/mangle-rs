@@ -67,6 +67,11 @@ pub struct DatabaseConfig {
     pub idb_mode: IdbMode,
     pub recompute: RecomputeStrategy,
     pub store_backend: StoreBackend,
+    /// Fixed evaluation time for `fn:time:now` (nanos since Unix
+    /// epoch). `None` = read the local clock. In a replicated cluster
+    /// the leader resolves "now" once at propose time and replicates it
+    /// with the command, so every node derives identical facts.
+    pub eval_time: Option<i64>,
 }
 
 struct DatabaseState {
@@ -91,6 +96,10 @@ pub struct Database {
     idb_backend: Option<Arc<dyn IdbBackend>>,
     recompute_is_incremental: bool,
     state: RwLock<DatabaseState>,
+    /// Evaluation time for `fn:time:now` (nanos since Unix epoch);
+    /// `0` = read the local clock. Set from [`DatabaseConfig::eval_time`]
+    /// at open and updated per command by the server layer.
+    eval_time: std::sync::atomic::AtomicI64,
 }
 
 impl Database {
@@ -116,11 +125,16 @@ impl Database {
             }
         };
 
-        // Try loading cached IDB
+        // Try loading cached IDB. The cache key includes the evaluation
+        // time: a program whose rules call `fn:time:now` derives
+        // different facts per evaluation instant, so a snapshot from
+        // another instant must not be reused.
+        let eval_time = config.eval_time.unwrap_or(0);
         let mut cache_hit = false;
         if let Some(ref backend) = idb_backend
             && let Some((meta, snapshot)) = backend.load(&config.name)?
             && meta.program_hash == program_hash
+            && meta.eval_time == eval_time
             && edb_fingerprint
                 .as_ref()
                 .is_some_and(|fp| fp.0 == meta.edb_fingerprint)
@@ -141,7 +155,7 @@ impl Database {
             // Load EDB (predicates will be extracted inside full_recompute)
             load_edb_into_store(&config.edb_sources, &mut *store)?;
             // Compile and execute (with predicate pushdown for future reloads)
-            full_recompute(&config.source, &mut *store, None)?
+            full_recompute(&config.source, &mut *store, None, config.eval_time)?
         } else {
             // We loaded from cache — figure out relation sets from the store
             // For now, we re-derive them by compiling (without executing)
@@ -157,6 +171,7 @@ impl Database {
             let meta = crate::backend::CacheMeta {
                 program_hash,
                 edb_fingerprint: fp.0.clone(),
+                eval_time,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -183,7 +198,23 @@ impl Database {
             idb_backend,
             recompute_is_incremental,
             state: RwLock::new(state),
+            eval_time: std::sync::atomic::AtomicI64::new(eval_time),
         })
+    }
+
+    /// The evaluation time used for `fn:time:now` (nanos since Unix
+    /// epoch); `None` = the local clock is read at each recompute.
+    fn effective_eval_time(&self) -> Option<i64> {
+        let t = self.eval_time.load(std::sync::atomic::Ordering::Relaxed);
+        (t != 0).then_some(t)
+    }
+
+    /// Set the evaluation time used for `fn:time:now` (nanos since Unix
+    /// epoch; `0` = read the local clock). The server layer sets this
+    /// from the replicated command before each recompute, so every node
+    /// evaluates at the leader-resolved instant.
+    pub fn set_eval_time(&self, nanos: i64) {
+        self.eval_time.store(nanos, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Query all tuples in a relation.
@@ -240,11 +271,13 @@ impl Database {
         )?;
 
         // Recompute
+        let now = self.effective_eval_time();
         let (edb_rels, idb_rels, provenance) = full_recompute(
             &self.config_source,
             &mut *state.store,
             Some(&self.edb_sources),
-        )?;
+            now,
+        )?;;
         state.edb_relations = edb_rels;
         state.idb_relations = idb_rels;
         state.provenance = provenance;
@@ -258,6 +291,7 @@ impl Database {
             let meta = crate::backend::CacheMeta {
                 program_hash: state.program_hash,
                 edb_fingerprint: fp.0.clone(),
+                eval_time: now.unwrap_or(0),
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -367,8 +401,9 @@ impl Database {
         }
 
         // Re-execute
+        let now = self.effective_eval_time();
         let (_, idb_rels, provenance) =
-            full_recompute(&self.config_source, &mut *state.store, None)?;
+            full_recompute(&self.config_source, &mut *state.store, None, now)?;
         state.idb_relations = idb_rels;
         state.provenance = provenance;
 
@@ -379,6 +414,7 @@ impl Database {
             let meta = crate::backend::CacheMeta {
                 program_hash: state.program_hash,
                 edb_fingerprint: fp.0.clone(),
+                eval_time: now.unwrap_or(0),
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -571,6 +607,7 @@ fn full_recompute(
     source: &str,
     store: &mut dyn Store,
     edb_sources: Option<&[Arc<dyn EdbSource>]>,
+    now: Option<i64>,
 ) -> Result<(HashSet<String>, HashSet<String>, Option<ProvenanceIndex>)> {
     let arena = Arena::new_with_global_interner();
     let (mut ir, stratified) = compile_source(source, &arena)?;
@@ -651,8 +688,14 @@ fn full_recompute(
     }
     exec_store.merge_deltas();
 
-    // Execute using the driver
-    let interpreter = mangle_driver::execute(&mut ir, &stratified, Box::new(exec_store))?;
+    // Execute using the driver, with the fixed evaluation time for
+    // `fn:time:now` when one is set (replicated, leader-resolved).
+    let interpreter = match now {
+        Some(nanos) => {
+            mangle_driver::execute_with_now(&mut ir, &stratified, Box::new(exec_store), nanos)?
+        }
+        None => mangle_driver::execute(&mut ir, &stratified, Box::new(exec_store))?,
+    };
 
     // Copy IDB results back into the target store
     for rel in &idb_names {
@@ -686,6 +729,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -705,6 +749,51 @@ mod tests {
     }
 
     #[test]
+    fn test_eval_time_fixes_time_now() -> Result<()> {
+        // A leader-resolved evaluation time makes `fn:time:now`
+        // deterministic: two databases opened with the same time derive
+        // the same facts, and a different time derives different facts.
+        let open_at = |t: i64| {
+            let config = DatabaseConfig {
+                name: "now".to_string(),
+                source: r#"
+                    q(X) :- p(X).
+                    now(X) :- X = fn:time:now().
+                "#
+                .to_string(),
+                edb_sources: vec![],
+                idb_mode: IdbMode::InMemory,
+                recompute: RecomputeStrategy::Full,
+                store_backend: StoreBackend::InMemory,
+                eval_time: Some(t),
+            };
+            Database::open(config)
+        };
+
+        let t1 = 1_700_000_000_000_000_000;
+        let t2 = 1_700_000_001_000_000_000;
+        let db_a = open_at(t1)?;
+        let db_b = open_at(t1)?;
+        let db_c = open_at(t2)?;
+
+        let now_a = db_a.query("now")?;
+        let now_b = db_b.query("now")?;
+        let now_c = db_c.query("now")?;
+        assert_eq!(now_a, vec![vec![Value::Time(t1)]]);
+        assert_eq!(now_b, now_a, "same eval_time → identical facts");
+        assert_eq!(now_c, vec![vec![Value::Time(t2)]]);
+
+        // A mutation re-derives `now` at the currently-set eval time.
+        db_a.insert("p", vec![Value::Number(1)])?; // EDB insert triggers recompute
+        assert_eq!(db_a.query("now")?, vec![vec![Value::Time(t1)]]);
+        db_a.set_eval_time(t2);
+        db_a.insert("p", vec![Value::Number(2)])?;
+        assert_eq!(db_a.query("now")?, vec![vec![Value::Time(t2)]]);
+
+        Ok(())
+    }
+
+    #[test]
     fn test_database_reachability() -> Result<()> {
         let config = DatabaseConfig {
             name: "test".to_string(),
@@ -718,6 +807,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -740,6 +830,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -806,6 +897,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -837,6 +929,7 @@ mod tests {
             idb_mode: IdbMode::Cached(backend.clone()),
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db1 = Database::open(config1)?;
@@ -860,6 +953,7 @@ mod tests {
             idb_mode: IdbMode::Cached(backend.clone()),
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db2 = Database::open(config2)?;
@@ -909,6 +1003,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -941,6 +1036,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -969,6 +1065,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -993,6 +1090,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -1017,6 +1115,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let result = Database::open(config);
@@ -1137,6 +1236,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -1197,6 +1297,7 @@ mod tests {
             idb_mode: IdbMode::InMemory,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: None,
         };
 
         let db = Database::open(config)?;
@@ -1213,5 +1314,88 @@ mod tests {
         // inside the Database. We verify correctness instead.
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod groupby_determinism {
+    use super::*;
+
+    // Regression test for per-process non-determinism (DISTRIBUTED_PLAN.md
+    // §4.1): `Op::GroupBy` iterated its groups via a std HashMap, whose
+    // iteration order is randomized per process (RandomState). The group
+    // order decided the insertion order of derived facts, which
+    // order-sensitive aggregates baked into values — so the SAME program
+    // derived DIFFERENT `fn:collect` lists in different processes (i.e.,
+    // on different cluster nodes). Groups are now iterated in sorted key
+    // order (BTreeMap), making the collect order canonical: sorted by
+    // group key.
+    //
+    // Two stores in one process (the determinism-test setup) share a
+    // RandomState and cannot catch this; asserting the canonical order
+    // does.
+    #[test]
+    fn groupby_collect_order_is_canonical() {
+        let config = DatabaseConfig {
+            name: "probe".to_string(),
+            source: r#"
+                src(3, 30). src(1, 10). src(4, 40). src(8, 80).
+                src(5, 50). src(2, 20). src(7, 70). src(6, 60).
+                g(K, C) :- src(K, V) |> do fn:group_by(K); let C = fn:count(V).
+                out(L) :- g(X, C) |> do fn:group_by(); let L = fn:collect(X).
+            "#
+            .to_string(),
+            edb_sources: vec![],
+            idb_mode: IdbMode::InMemory,
+            recompute: RecomputeStrategy::Full,
+            store_backend: StoreBackend::InMemory,
+            eval_time: None,
+        };
+        let db = Database::open(config).unwrap();
+        let out = db.query("out").unwrap();
+        // Exactly one fact: the list of group keys, in sorted order.
+        let expected = vec![vec![Value::Compound(
+            mangle_common::CompoundKind::List,
+            (1..=8).map(Value::Number).collect(),
+        )]];
+        assert_eq!(out, expected);
+    }
+
+    // A mutation must re-derive the same canonical order (the recompute
+    // path re-inserts IDB facts; their order must stay deterministic).
+    #[test]
+    fn groupby_collect_order_stable_across_recompute() {
+        let config = DatabaseConfig {
+            name: "probe".to_string(),
+            source: r#"
+                # `src` is purely extensional (no facts in source), so
+                # inserted facts persist across recomputes.
+                g(K, C) :- src(K, V) |> do fn:group_by(K); let C = fn:count(V).
+                out(L) :- g(X, C) |> do fn:group_by(); let L = fn:collect(X).
+            "#
+            .to_string(),
+            edb_sources: vec![],
+            idb_mode: IdbMode::InMemory,
+            recompute: RecomputeStrategy::Full,
+            store_backend: StoreBackend::InMemory,
+            eval_time: None,
+        };
+        let db = Database::open(config).unwrap();
+        // No EDB facts yet → no groups → no `out` facts.
+        assert!(db.query("out").unwrap().is_empty());
+
+        // Grow the EDB in unsorted order (each insert triggers a
+        // recompute) and check the canonical collect order.
+        db.insert("src", vec![Value::Number(3), Value::Number(30)])
+            .unwrap();
+        db.insert("src", vec![Value::Number(1), Value::Number(10)])
+            .unwrap();
+        db.insert("src", vec![Value::Number(2), Value::Number(20)])
+            .unwrap();
+        let expected = vec![vec![Value::Compound(
+            mangle_common::CompoundKind::List,
+            vec![Value::Number(1), Value::Number(2), Value::Number(3)],
+        )]];
+        assert_eq!(db.query("out").unwrap(), expected);
     }
 }

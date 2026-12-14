@@ -347,6 +347,7 @@ mod tests {
                 relation: "edge".into(),
                 tuple: vec![Value::Number(1), Value::String("x".into())],
             }],
+            eval_time: 1_700_000_000_000_000_000,
         });
         let e = openraft::Entry::<TypeConfig> {
             log_id: LogId::new(CommittedLeaderId::new(4, 2), 17),

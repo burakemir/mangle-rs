@@ -113,6 +113,7 @@ mod tests {
         let meta = CacheMeta {
             program_hash: [0xAB; 32],
             edb_fingerprint: vec![0xCD; 32],
+            eval_time: 0,
             created_at: 1234567890,
         };
 

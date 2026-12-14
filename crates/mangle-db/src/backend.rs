@@ -27,6 +27,12 @@ pub struct CacheMeta {
     /// Combined fingerprint of all EDB sources.
     #[serde(with = "hex_vec")]
     pub edb_fingerprint: Vec<u8>,
+    /// The evaluation time (nanos since Unix epoch) the IDB was derived
+    /// at — programs calling `fn:time:now` derive different facts per
+    /// instant, so the cache is only valid for the same `eval_time`
+    /// (0 = derived with the local clock, unset).
+    #[serde(default)]
+    pub eval_time: i64,
     /// Unix timestamp when the cache was created.
     pub created_at: u64,
 }

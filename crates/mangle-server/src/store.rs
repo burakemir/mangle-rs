@@ -116,6 +116,21 @@ pub struct ProgramStore {
     edb_dir: Option<PathBuf>,
     idb_cache_dir: Option<PathBuf>,
     mutation_log: Option<MutationLog>,
+    /// Evaluation time (nanos since Unix epoch) of the last applied
+    /// command — 0 until the first command. Programs whose rules call
+    /// `fn:time:now` derive facts from this time; it is recorded in
+    /// snapshots so a restore recomputes the same IDB.
+    last_eval_time: i64,
+}
+
+/// The current wall-clock time in nanoseconds since the Unix epoch —
+/// the fallback for commands that carry no evaluation time (direct,
+/// non-replicated application).
+pub fn local_now_nanos() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
 /// Info returned when listing programs.
@@ -157,6 +172,7 @@ impl ProgramStore {
             edb_dir: None,
             idb_cache_dir: None,
             mutation_log: None,
+            last_eval_time: 0,
         }
     }
 
@@ -185,7 +201,9 @@ impl ProgramStore {
     }
 
     /// Build a DatabaseConfig for the given program name and source.
-    fn make_db_config(&self, name: &str, source: &str) -> DatabaseConfig {
+    /// `eval_time` (nanos since Unix epoch; 0 = local clock) fixes the
+    /// value of `fn:time:now` for the initial evaluation.
+    fn make_db_config(&self, name: &str, source: &str, eval_time: i64) -> DatabaseConfig {
         let mut edb_sources: Vec<Arc<dyn mangle_db::EdbSource>> = vec![];
 
         // If edb_dir is configured and a per-program subdirectory exists, attach it
@@ -209,12 +227,22 @@ impl ProgramStore {
             idb_mode,
             recompute: RecomputeStrategy::Full,
             store_backend: StoreBackend::InMemory,
+            eval_time: (eval_time != 0).then_some(eval_time),
         }
     }
 
     /// Compile source, execute, and store the resulting Database.
+    /// `fn:time:now` reads the local clock (single-node semantics).
     pub fn load(&mut self, name: &str, source: &str) -> Result<ProgramInfo> {
-        let config = self.make_db_config(name, source);
+        self.load_at(name, source, 0)
+    }
+
+    /// Compile source, execute, and store the resulting Database,
+    /// evaluating `fn:time:now` at `eval_time` (nanos since Unix epoch;
+    /// 0 = the local clock). The replicated path passes the command's
+    /// leader-resolved time so every node derives the same facts.
+    pub fn load_at(&mut self, name: &str, source: &str, eval_time: i64) -> Result<ProgramInfo> {
+        let config = self.make_db_config(name, source, eval_time);
         eprintln!(
             "[mangle] Loading program '{}': {} EDB sources, idb_mode={}, store_backend={}",
             name,
@@ -366,11 +394,25 @@ impl ProgramStore {
     /// state produces identical state and identical [`ApplyOutcome`]s.
     /// `Mutate` commands apply all their ops in one `Database::batch()` —
     /// one IDB recompute per command, all-or-nothing semantics.
+    ///
+    /// Commands that trigger a recompute carry an evaluation time for
+    /// `fn:time:now` (resolved by the leader at propose time). A command
+    /// without one (direct, non-replicated application) falls back to
+    /// this node's local clock.
     pub fn apply(&mut self, cmd: &Command) -> Result<ApplyOutcome> {
+        let eval_time = if cmd.eval_time() != 0 {
+            cmd.eval_time()
+        } else {
+            local_now_nanos()
+        };
         match cmd {
-            Command::Mutate(m) => self.apply_mutate(m),
+            Command::Mutate(m) => {
+                self.last_eval_time = eval_time;
+                self.apply_mutate(m, eval_time)
+            }
             Command::LoadProgram(l) => {
-                let info = self.load(&l.name, &l.source)?;
+                self.last_eval_time = eval_time;
+                let info = self.load_at(&l.name, &l.source, eval_time)?;
                 Ok(ApplyOutcome::Loaded {
                     name: info.name,
                     predicates: info.predicates,
@@ -391,8 +433,9 @@ impl ProgramStore {
     /// source-defined, re-derived relations), classify the rest against
     /// the current store state (skipping no-ops), apply the effective ops
     /// as one batch, then update the ledger and the (interim, pre-WAL)
-    /// mutation log.
-    fn apply_mutate(&mut self, cmd: &MutateCommand) -> Result<ApplyOutcome> {
+    /// mutation log. `eval_time` (nanos since Unix epoch) fixes
+    /// `fn:time:now` for the command's IDB recompute.
+    fn apply_mutate(&mut self, cmd: &MutateCommand, eval_time: i64) -> Result<ApplyOutcome> {
         let ProgramStore {
             programs,
             mutation_log,
@@ -402,6 +445,11 @@ impl ProgramStore {
         let prog = programs
             .get_mut(&cmd.program)
             .ok_or_else(|| anyhow!("program '{}' not found", cmd.program))?;
+
+        // Every node re-derives IDB locally on apply; evaluate
+        // `fn:time:now` at the command's replicated time so all nodes
+        // (and every replay) derive identical facts.
+        prog.db.set_eval_time(eval_time);
 
         // Validate before touching anything (atomic semantics): relations
         // defined by the program source are re-derived on every recompute,
@@ -517,27 +565,36 @@ impl ProgramStore {
     /// excluded (re-read from local config on restore, with retracted-
     /// external entries re-applied afterwards).
     pub fn snapshot_state(&self) -> mangle_proto::Snapshot {
+        // Sorted by name: the serialized snapshot bytes must not depend
+        // on HashMap iteration order (per-process random), so two nodes
+        // snapshotting identical state produce identical bytes.
+        let mut programs: Vec<(&String, &StoredProgram)> = self.programs.iter().collect();
+        programs.sort_by(|a, b| a.0.cmp(b.0));
         mangle_proto::Snapshot {
-            programs: self
-                .programs
-                .iter()
+            programs: programs
+                .into_iter()
                 .map(|(name, prog)| mangle_proto::SnapshotProgram {
                     name: name.clone(),
                     source: prog.source.clone(),
                     ledger: ledger_to_snapshot(&prog.ledger),
                 })
                 .collect(),
+            last_eval_time: self.last_eval_time,
         }
     }
 
     /// Replace the entire store state from a snapshot: clear everything,
     /// then rebuild each program from its source and replay its ledger
     /// (replicated facts inserted, retracted-external facts re-retracted)
-    /// in one batch per program — one IDB recompute each.
+    /// in one batch per program — one IDB recompute each. The recompute
+    /// evaluates `fn:time:now` at the snapshot's `last_eval_time` so a
+    /// program whose rules read the clock reproduces the pre-snapshot
+    /// IDB exactly.
     pub fn install_snapshot_state(&mut self, snap: &mangle_proto::Snapshot) -> Result<()> {
         self.programs.clear();
+        self.last_eval_time = snap.last_eval_time;
         for prog in &snap.programs {
-            let info = self.load(&prog.name, &prog.source)?;
+            let info = self.load_at(&prog.name, &prog.source, snap.last_eval_time)?;
             let ledger = ledger_from_snapshot(&prog.ledger);
             let stored = self
                 .programs
@@ -672,6 +729,7 @@ fn mutate_one(
             relation: relation.to_string(),
             tuple,
         }],
+        eval_time: 0,
     })
 }
 
@@ -967,6 +1025,7 @@ mod tests {
         Command::Mutate(MutateCommand {
             program: program.to_string(),
             ops,
+            eval_time: 0,
         })
     }
 
@@ -985,6 +1044,7 @@ mod tests {
             .apply(&Command::LoadProgram(LoadProgramCommand {
                 name: "t".into(),
                 source: "q(X) :- p(X).".into(),
+                eval_time: 0,
             }))
             .unwrap();
 
@@ -1237,6 +1297,7 @@ mod tests {
             .apply(&Command::LoadProgram(LoadProgramCommand {
                 name: "t".into(),
                 source: "p(1).".into(),
+                eval_time: 0,
             }))
             .unwrap();
         assert!(

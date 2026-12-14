@@ -6,6 +6,32 @@ All notable changes in mangle/rust will be documented in this file.
 
 ### 🚀 Features
 
+- **Deterministic `fn:time:now` under replication (leader-resolved
+  evaluation time)**: programs whose rules call `fn:time:now` are now safe
+  in a Raft cluster. Every command that triggers an IDB recompute
+  (`Mutate`, `LoadProgram`) carries an `eval_time` (nanos since Unix epoch)
+  stamped by the leader at propose time and replicated inside the command;
+  each node's local recompute evaluates `now` at that instant instead of
+  reading its own clock, so followers, log replays and snapshot restores
+  (the snapshot records the last applied `eval_time`) all derive identical
+  facts. The IDB cache key now includes the evaluation time. Commands
+  applied without an `eval_time` (direct, non-replicated) keep the old
+  local-clock semantics. Covered by interpreter, database, determinism
+  (two-store replay + snapshot round-trip) and 3-node cluster tests.
+
+- **Fixed per-process non-determinism in derived-fact order**: `Op::GroupBy`
+  and temporal coalescing iterated their groups via `std::HashMap`, whose
+  iteration order is randomized per process — so the same program could
+  derive different facts on different nodes (empirically: the same
+  `fn:collect` program produced a different list order in every process).
+  The order surfaced through order-sensitive builtins (`fn:collect`,
+  `fn:collect_distinct`, `fn:float:sum` via non-associative float
+  addition). Groups now iterate in sorted key order (`BTreeMap`), making
+  the collect order canonical, and snapshot serialization is sorted by
+  program name (identical state → identical bytes). The in-process
+  determinism tests cannot catch this class (both stores share one
+  `RandomState`); regression tests assert the canonical order directly.
+
 - **Multi-node Raft consensus for `mangle-server`, Phase 2 of the
   distributed plan**: a 3-node cluster with replicated, linearizable
   writes. New `mangle.RaftService` (internal, same port as the client

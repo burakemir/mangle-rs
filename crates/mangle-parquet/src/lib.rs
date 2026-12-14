@@ -46,6 +46,7 @@
 //!         idb_mode: IdbMode::InMemory,
 //!         recompute: RecomputeStrategy::Full,
 //!         store_backend: StoreBackend::InMemory,
+//!         eval_time: None, // fixed `fn:time:now` (None = local clock)
 //!     };
 //!
 //!     let db = Database::open(config)?;
